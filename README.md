@@ -219,7 +219,8 @@ hardware and Bluetooth.
 5. `start(path, resumeState)` begins asynchronous loading and starts play
    automatically after preflight. Poll `status()` for the `Phase` and errors.
 6. `requestPause()`, `requestResume()`, `requestSave()`, `requestRetrySave()` and
-   `requestStop()` only set flags for the emulator task. Pause, save and stop
+   `requestStop()` set a flag and wake the emulator task, which sleeps on a task
+   notification while paused or after a failed save. Pause, save and stop
    write battery RAM and a full checkpoint.
 7. `join(timeoutMs)` waits for the task to finish. After a stop or an error,
    call it before destroying or reusing the `Session`.
@@ -228,7 +229,15 @@ Callbacks run on the emulator task and must copy data before returning:
 
 - The frame callback gets a borrowed 5,760-byte 160x144 image in the
   `gb_emulator_pixels` format. It fires for every emulated frame, about 60 times
-  a second; a display task can take the latest frame at its own refresh rate.
+  a second, unless `Callbacks::nextSampleUs` is set. That hook returns the
+  `esp_timer` time of the display's next sample (0 when unknown) and
+  `samplePeriodUs` its period; a frame no sample could show is then emulated
+  without drawing and the frame callback is skipped, never twice in a row.
+  Audio is still produced for every frame, and `Status::rendered` counts the
+  frames passed to the callback.
+- `Callbacks::phaseChanged` fires on every phase change and once more after the
+  task has finished, so an event-driven host can check `status()` and
+  `join(0)` without a timer.
 - The audio callback gets 523 or 524 signed mono samples at 31.25 kHz per frame.
 - The button callback returns the `gameboy::Button` bits: A, B, Select, Start,
   Right, Left, Up, Down.

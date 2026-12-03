@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <gameboy/RenderPolicy.h>
+
 #ifdef ARDUINO_ARCH_ESP32
 #include <atomic>
 #include <freertos/FreeRTOS.h>
@@ -23,6 +25,13 @@ struct Callbacks {
   uint8_t (*buttons)(void*) = nullptr;
   void (*frame)(void*, const uint8_t* packed, size_t bytes) = nullptr;
   void (*audio)(void*, const int16_t* mono, size_t samples) = nullptr;
+  // esp_timer time of the display's next sample, or 0 when unknown. Without this hook every
+  // frame is drawn; with it a frame no sample could show is emulated without drawing.
+  int64_t (*nextSampleUs)(void*) = nullptr;
+  int64_t samplePeriodUs = 33334;
+  // Runs on the player task whenever the phase changes and once more after the task has
+  // finished, so a host waiting on events can poll status() and join(0) without a timer.
+  void (*phaseChanged)(void*) = nullptr;
 };
 
 enum class Phase : uint8_t {
@@ -35,6 +44,8 @@ struct Status {
   char errorMessage[128]{};
   char game[256]{};
   uint32_t frames = 0;
+  uint32_t rendered = 0;
+  uint64_t busyUs = 0;             // time spent emulating and handing frames over
   bool saveDirty = false;
   bool stateAvailable = false;
 };
@@ -66,6 +77,7 @@ class Session {
   static void taskEntry(void* context);
   static void saveEntry(void* context);
   void run();
+  void wake();
   void update(Phase phase, int error = 0, const char* message = nullptr);
   void setDirty(bool dirty);
   bool startSaveWorker();
@@ -79,6 +91,7 @@ class Session {
   mutable portMUX_TYPE statusMux_ = portMUX_INITIALIZER_UNLOCKED;
   Status status_{};
   TaskHandle_t task_ = nullptr;
+  TaskHandle_t wakeTask_ = nullptr;
   SemaphoreHandle_t done_ = nullptr;
   TaskHandle_t saveTask_ = nullptr;
   SemaphoreHandle_t saveWake_ = nullptr;

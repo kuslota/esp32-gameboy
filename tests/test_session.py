@@ -59,15 +59,33 @@ inline void vSemaphoreDelete(SemaphoreHandle_t sem) { delete sem; }
     (fake / "freertos/task.h").write_text(r'''
 #pragma once
 #include "FreeRTOS.h"
-using TaskHandle_t = void*;
+struct FakeTask { std::mutex mutex; std::condition_variable cv; unsigned count = 0; };
+using TaskHandle_t = FakeTask*;
+inline thread_local FakeTask* currentTask = nullptr;
 inline int xTaskCreatePinnedToCore(void (*fn)(void*), const char*, unsigned, void* arg,
                                    unsigned, TaskHandle_t* handle, int) {
-  *handle = reinterpret_cast<void*>(1);
-  std::thread([=] { fn(arg); }).detach();
+  auto* task = new FakeTask;
+  *handle = task;
+  std::thread([=] { currentTask = task; fn(arg); }).detach();
   return pdPASS;
+}
+inline TaskHandle_t xTaskGetCurrentTaskHandle() { return currentTask; }
+inline int xTaskNotifyGive(TaskHandle_t task) {
+  { std::lock_guard<std::mutex> lock(task->mutex); ++task->count; }
+  task->cv.notify_one(); return pdTRUE;
+}
+inline unsigned ulTaskNotifyTake(int, uint32_t ms) {
+  std::unique_lock<std::mutex> lock(currentTask->mutex);
+  currentTask->cv.wait_for(lock, std::chrono::milliseconds(ms), [] { return currentTask->count; });
+  unsigned taken = currentTask->count; currentTask->count = 0; return taken;
 }
 inline void vTaskDelay(uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 inline void vTaskDelete(void*) {}
+inline int xTaskCreatePinnedToCoreWithCaps(void (*fn)(void*), const char* name, unsigned stack, void* arg,
+                                           unsigned priority, TaskHandle_t* handle, int core, unsigned) {
+  return xTaskCreatePinnedToCore(fn, name, stack, arg, priority, handle, core);
+}
+inline void vTaskDeleteWithCaps(void* task) { vTaskDelete(task); }
 ''')
     (fake / "esp_heap_caps.h").write_text(r'''
 #pragma once
@@ -90,20 +108,33 @@ inline int64_t esp_timer_get_time() {
 ''')
     (work / "session_test.cpp").write_text(r'''
 #include <gameboy/GameBoy.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <thread>
+#include <vector>
 using namespace std::chrono_literals;
 using gameboy::Phase;
 gameboy::Session* activeSession = nullptr;
-struct Signals { std::atomic<int> frames{0}, audio{0}; };
+struct Signals {
+  std::atomic<int> frames{0}, audio{0}, phaseChanges{0};
+  std::atomic<int64_t> sampleUs{0};
+  std::atomic<uint32_t> lastRendered{0}, widestGap{0};
+};
+void phaseChanged(void* context) { static_cast<Signals*>(context)->phaseChanges++; }
+int64_t sampleTime(void* context) { return static_cast<Signals*>(context)->sampleUs.load(); }
 uint8_t buttons(void*) { return 0; }
 void frame(void* context, const uint8_t*, size_t size) {
   if (size != 5760) std::abort();
-  static_cast<Signals*>(context)->frames++;
+  auto* signals = static_cast<Signals*>(context);
+  signals->frames++;
+  const uint32_t index = activeSession->status().frames;
+  const uint32_t gap = index - signals->lastRendered.load();
+  if (gap > signals->widestGap) signals->widestGap = gap;
+  signals->lastRendered = index;
 }
 void audio(void* context, const int16_t*, size_t count) {
   if (count != 523 && count != 524) std::abort();
@@ -202,6 +233,64 @@ int main(int argc, char** argv) {
   session.requestStop();
   until([&] { return session.status().phase == Phase::Idle; });
   if (!session.join(1000)) return 20;
+  // Without a sample-time hook every emulated frame is drawn.
+  const int priorFrames = signals.frames.load();
+  if (!session.start(argv[1])) return 30;
+  until([&] { return session.status().frames >= 20; });
+  session.requestPause();
+  until([&] { return session.status().phase == Phase::Paused; });
+  if (session.status().rendered != session.status().frames ||
+      signals.frames - priorFrames != int(session.status().frames)) return 31;
+  session.requestStop();
+  until([&] { return session.status().phase == Phase::Idle; });
+  if (!session.join(1000)) return 32;
+  // A display sample far in the future lets frames be skipped, never two in a row,
+  // while audio is still produced for every emulated frame.
+  Signals skipping;
+  gameboy::Session skipper;
+  activeSession = &skipper;
+  skipping.sampleUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      (std::chrono::steady_clock::now() + 1h).time_since_epoch()).count();
+  if (!skipper.begin({&skipping, buttons, frame, audio, sampleTime, 33334, phaseChanged}) ||
+      !skipper.start(argv[1])) return 33;
+  until([&] { return skipper.status().frames >= 40; });
+  skipper.requestPause();
+  until([&] { return skipper.status().phase == Phase::Paused; });
+  const auto skipStatus = skipper.status();
+  if (skipStatus.rendered >= skipStatus.frames || skipStatus.rendered < 2) return 34;
+  if (skipping.frames != int(skipStatus.rendered) || skipping.widestGap > 2) return 35;
+  if (skipping.audio != int(skipStatus.frames)) return 36;
+  // A sample time already past means nothing can be skipped.
+  skipping.sampleUs = 1;
+  skipper.requestResume();
+  until([&] { return skipper.status().phase == Phase::Playing; });
+  const auto before2 = skipper.status();
+  until([&] { return skipper.status().frames >= before2.frames + 20; });
+  skipper.requestPause();
+  until([&] { return skipper.status().phase == Phase::Paused; });
+  const auto after2 = skipper.status();
+  if (after2.rendered - before2.rendered < after2.frames - before2.frames - 1) return 37;
+  // Resume wakes the paused task through its notification, not a poll.
+  std::vector<double> latencies;
+  for (int i = 0; i < 20; ++i) {
+    const auto asked = std::chrono::steady_clock::now();
+    skipper.requestResume();
+    while (skipper.status().phase != Phase::Playing) std::this_thread::sleep_for(100us);
+    latencies.push_back(std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - asked).count());
+    skipper.requestPause();
+    until([&] { return skipper.status().phase == Phase::Paused; });
+  }
+  std::sort(latencies.begin(), latencies.end());
+  if (latencies[10] > 3.0) { std::fprintf(stderr, "resume median %.2f ms\n", latencies[10]); return 38; }
+  skipper.requestSave();
+  until([&] { return skipper.status().phase == Phase::Paused; });
+  skipper.requestStop();
+  until([&] { return skipper.status().phase == Phase::Idle; });
+  if (!skipper.join(1000)) return 39;
+  // Loading, Playing, 22 pause/resume pairs, Saving and Stopping each announce themselves,
+  // plus the notice after the task has finished.
+  if (skipping.phaseChanges < 40) return 40;
   std::puts("PASS: autostart, pause boundary, async battery autosave, drain, failure retention, retry, stop");
 }
 ''')

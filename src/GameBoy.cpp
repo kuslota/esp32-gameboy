@@ -26,6 +26,9 @@ constexpr char kRomDirectory[] = GAMEBOY_ROM_DIRECTORY;
 #define GAMEBOY_AUTOSAVE_US 30000000u
 #endif
 constexpr uint32_t kAutosaveUs = GAMEBOY_AUTOSAVE_US;
+// Stacks in PSRAM leave internal RAM to the gamepad's Bluetooth and game audio. Tasks with such a
+// stack must never write flash themselves; these only use the SD card.
+constexpr uint32_t kTaskMemory = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
 uint8_t* psram(size_t bytes) {
   return static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -145,7 +148,7 @@ bool Session::start(const char* path, bool resumeState) {
   portEXIT_CRITICAL(&statusMux_);
   done_ = xSemaphoreCreateBinary();
   if (!done_) { update(Phase::Error, -1, "Not enough memory for player task"); return false; }
-  if (xTaskCreatePinnedToCore(taskEntry, "gb_player", 8192, this, 4, &task_, 1) != pdPASS) {
+  if (xTaskCreatePinnedToCoreWithCaps(taskEntry, "gb_player", 8192, this, 4, &task_, 1, kTaskMemory) != pdPASS) {
     vSemaphoreDelete(done_); done_ = nullptr;
     update(Phase::Error, -1, "Could not start player task");
     return false;
@@ -153,11 +156,18 @@ bool Session::start(const char* path, bool resumeState) {
   return true;
 }
 
-void Session::requestPause() { pause_ = true; }
-void Session::requestResume() { resume_ = true; }
-void Session::requestSave() { save_ = true; }
-void Session::requestRetrySave() { retry_ = true; }
-void Session::requestStop() { stop_ = true; retry_ = true; }
+// Notifications latch, so a request made between the flag checks and the wait is not lost.
+void Session::wake() {
+  portENTER_CRITICAL(&statusMux_);
+  if (wakeTask_) xTaskNotifyGive(wakeTask_);
+  portEXIT_CRITICAL(&statusMux_);
+}
+
+void Session::requestPause() { pause_ = true; wake(); }
+void Session::requestResume() { resume_ = true; wake(); }
+void Session::requestSave() { save_ = true; wake(); }
+void Session::requestRetrySave() { retry_ = true; wake(); }
+void Session::requestStop() { stop_ = true; retry_ = true; wake(); }
 
 Status Session::status() const {
   portENTER_CRITICAL(&statusMux_);
@@ -168,6 +178,7 @@ Status Session::status() const {
 
 void Session::update(Phase phase, int error, const char* message) {
   portENTER_CRITICAL(&statusMux_);
+  const bool changed = status_.phase != phase;
   status_.phase = phase;
   status_.error = error;
   if (message) {
@@ -175,6 +186,7 @@ void Session::update(Phase phase, int error, const char* message) {
     status_.errorMessage[sizeof(status_.errorMessage) - 1] = 0;
   } else status_.errorMessage[0] = 0;
   portEXIT_CRITICAL(&statusMux_);
+  if (changed && callbacks_.phaseChanged) callbacks_.phaseChanged(callbacks_.context);
 }
 
 void Session::setDirty(bool dirty) {
@@ -193,8 +205,8 @@ bool Session::startSaveWorker() {
   saveWorkerBusy_.store(false);
   saveWorkerPending_.store(false);
   saveWorkerFailed_.store(false);
-  return xTaskCreatePinnedToCore(saveEntry, "gb_save", 4096, this, 1,
-                                  &saveTask_, 0) == pdPASS;
+  return xTaskCreatePinnedToCoreWithCaps(saveEntry, "gb_save", 4096, this, 1,
+                                         &saveTask_, 0, kTaskMemory) == pdPASS;
 }
 
 void Session::saveEntry(void* context) {
@@ -212,7 +224,7 @@ void Session::saveEntry(void* context) {
     xSemaphoreGive(self->saveDone_);
   }
   xSemaphoreGive(self->saveExit_);
-  vTaskDelete(nullptr);
+  vTaskDeleteWithCaps(nullptr);
 }
 
 bool Session::submitBatteryBuffer() {
@@ -300,9 +312,18 @@ void Session::cleanup() {
 
 void Session::taskEntry(void* context) {
   auto* self = static_cast<Session*>(context);
+  portENTER_CRITICAL(&self->statusMux_);
+  self->wakeTask_ = xTaskGetCurrentTaskHandle();
+  portEXIT_CRITICAL(&self->statusMux_);
   self->run();
+  portENTER_CRITICAL(&self->statusMux_);
+  self->wakeTask_ = nullptr;
+  portEXIT_CRITICAL(&self->statusMux_);
+  const auto phaseChanged = self->callbacks_.phaseChanged;
+  void* const hostContext = self->callbacks_.context;
   xSemaphoreGive(self->done_);
-  vTaskDelete(nullptr);
+  if (phaseChanged) phaseChanged(hostContext);
+  vTaskDeleteWithCaps(nullptr);
 }
 
 void Session::run() {
@@ -368,7 +389,8 @@ void Session::run() {
     uint32_t epochFrames = 0;
     uint64_t lastBatterySave = epoch;
     int16_t audio[GB_AUDIO_FRAME_SAMPLES_MAX];
-    bool playing = true;
+    bool playing = true, skippedLast = false;
+    int64_t renderedCostUs = 0;
     for (;;) {
       if (saveWorkerFailed_.load() && status().phase != Phase::SaveFailed &&
           status().phase != Phase::Saving) {
@@ -376,7 +398,7 @@ void Session::run() {
         update(Phase::SaveFailed, -5, "Could not write battery save to SD card");
       }
       if (status().phase == Phase::SaveFailed) {
-        if (!retry_.exchange(false)) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+        if (!retry_.exchange(false)) { ulTaskNotifyTake(pdTRUE, portMAX_DELAY); continue; }
         if (!persist(true)) continue;
         // The stop path owns the next transition. Do not publish Paused while
         // the host is preparing to release display and audio resources.
@@ -395,6 +417,7 @@ void Session::run() {
       if (resume_.exchange(false) && status().phase == Phase::Paused) {
         playing = true;
         epoch = static_cast<uint64_t>(esp_timer_get_time()); epochFrames = 0;
+        skippedLast = false; renderedCostUs = 0;
         update(Phase::Playing);
       }
       if (save_.exchange(false)) {
@@ -402,19 +425,33 @@ void Session::run() {
         update(playing ? Phase::Playing : Phase::Paused);
       }
       if (!playing || status().phase == Phase::SaveFailed) {
-        vTaskDelay(pdMS_TO_TICKS(10));
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         continue;
       }
+      const int64_t frameStart = esp_timer_get_time();
+      const bool render = skippedLast || !callbacks_.nextSampleUs ||
+          renderNeeded(callbacks_.nextSampleUs(callbacks_.context), frameStart,
+                       static_cast<int64_t>(epoch + gb_frame_time_us(epochFrames + 1)),
+                       renderedCostUs, callbacks_.samplePeriodUs);
       gb_emulator_buttons(callbacks_.buttons(callbacks_.context));
-      if (!gb_emulator_frame(false)) {
+      if (!gb_emulator_frame(!render)) {
         update(Phase::Error, gb_emulator_error(), "Game Boy core stopped"); break;
       }
       size_t samples = gb_emulator_audio_samples(audio, GB_AUDIO_FRAME_SAMPLES_MAX);
       if (samples) callbacks_.audio(callbacks_.context, audio, samples);
       portENTER_CRITICAL(&statusMux_);
       ++status_.frames;
+      if (render) ++status_.rendered;
       portEXIT_CRITICAL(&statusMux_);
-      callbacks_.frame(callbacks_.context, gb_emulator_pixels(), GB_PACKED_BYTES);
+      if (render) {
+        callbacks_.frame(callbacks_.context, gb_emulator_pixels(), GB_PACKED_BYTES);
+        renderedCostUs = esp_timer_get_time() - frameStart;
+      }
+      const int64_t frameEnd = esp_timer_get_time();
+      portENTER_CRITICAL(&statusMux_);
+      status_.busyUs += static_cast<uint64_t>(frameEnd - frameStart);
+      portEXIT_CRITICAL(&statusMux_);
+      skippedLast = !render;
       stateDirty_ = true;
       setDirty(true);
       uint64_t now = static_cast<uint64_t>(esp_timer_get_time());

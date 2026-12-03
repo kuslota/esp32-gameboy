@@ -27,6 +27,16 @@ completion callback before freeing the transfer. A control request that has
 not completed after one second is treated as failed; the port is power cycled
 after cleanup so an attached controller can enumerate again.
 
+With a `UsbPlugDetector` set (`setUsbPlugDetector`, before `start()`), the USB
+host is parked while nothing is attached: it gets two seconds to see a
+controller after each start, and in a menu `service(true)` stops it when none
+connects or one is unplugged. Parked, the console is restored, the USB pads are
+detached from the PHY and D+ is watched; a plug-in restarts the host, and a
+device that does not connect is ignored until D+ goes low. `active()` stays true
+while parked, `stop()` restores the pads, and a game (`service(false)`) keeps
+the host running. `armPlugWake()` makes D+ a light-sleep wake source. The PC
+console is unavailable while the host runs or is parked, as before.
+
 USB reports use `GP1:SSSS:MM:CC\n` (15 ASCII bytes), with a 16-bit sequence,
 eight-bit HID button mask, and CRC-8 polynomial `0x07` over protocol version,
 sequence, and mask. The host discards malformed, repeated, and older frames.
