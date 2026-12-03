@@ -26,6 +26,9 @@ constexpr char kRomDirectory[] = GAMEBOY_ROM_DIRECTORY;
 #define GAMEBOY_AUTOSAVE_US 30000000u
 #endif
 constexpr uint32_t kAutosaveUs = GAMEBOY_AUTOSAVE_US;
+// Stacks in PSRAM leave internal RAM to the gamepad's Bluetooth and game audio. Tasks with such a
+// stack must never write flash themselves; these only use the SD card.
+constexpr uint32_t kTaskMemory = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
 uint8_t* psram(size_t bytes) {
   return static_cast<uint8_t*>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -145,7 +148,7 @@ bool Session::start(const char* path, bool resumeState) {
   portEXIT_CRITICAL(&statusMux_);
   done_ = xSemaphoreCreateBinary();
   if (!done_) { update(Phase::Error, -1, "Not enough memory for player task"); return false; }
-  if (xTaskCreatePinnedToCore(taskEntry, "gb_player", 8192, this, 4, &task_, 1) != pdPASS) {
+  if (xTaskCreatePinnedToCoreWithCaps(taskEntry, "gb_player", 8192, this, 4, &task_, 1, kTaskMemory) != pdPASS) {
     vSemaphoreDelete(done_); done_ = nullptr;
     update(Phase::Error, -1, "Could not start player task");
     return false;
@@ -202,8 +205,8 @@ bool Session::startSaveWorker() {
   saveWorkerBusy_.store(false);
   saveWorkerPending_.store(false);
   saveWorkerFailed_.store(false);
-  return xTaskCreatePinnedToCore(saveEntry, "gb_save", 4096, this, 1,
-                                  &saveTask_, 0) == pdPASS;
+  return xTaskCreatePinnedToCoreWithCaps(saveEntry, "gb_save", 4096, this, 1,
+                                         &saveTask_, 0, kTaskMemory) == pdPASS;
 }
 
 void Session::saveEntry(void* context) {
@@ -221,7 +224,7 @@ void Session::saveEntry(void* context) {
     xSemaphoreGive(self->saveDone_);
   }
   xSemaphoreGive(self->saveExit_);
-  vTaskDelete(nullptr);
+  vTaskDeleteWithCaps(nullptr);
 }
 
 bool Session::submitBatteryBuffer() {
@@ -320,7 +323,7 @@ void Session::taskEntry(void* context) {
   void* const hostContext = self->callbacks_.context;
   xSemaphoreGive(self->done_);
   if (phaseChanged) phaseChanged(hostContext);
-  vTaskDelete(nullptr);
+  vTaskDeleteWithCaps(nullptr);
 }
 
 void Session::run() {
@@ -444,6 +447,10 @@ void Session::run() {
         callbacks_.frame(callbacks_.context, gb_emulator_pixels(), GB_PACKED_BYTES);
         renderedCostUs = esp_timer_get_time() - frameStart;
       }
+      const int64_t frameEnd = esp_timer_get_time();
+      portENTER_CRITICAL(&statusMux_);
+      status_.busyUs += static_cast<uint64_t>(frameEnd - frameStart);
+      portEXIT_CRITICAL(&statusMux_);
       skippedLast = !render;
       stateDirty_ = true;
       setDirty(true);

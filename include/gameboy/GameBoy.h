@@ -45,6 +45,7 @@ struct Status {
   char game[256]{};
   uint32_t frames = 0;
   uint32_t rendered = 0;
+  uint64_t busyUs = 0;             // time spent emulating and handing frames over
   bool saveDirty = false;
   bool stateAvailable = false;
 };

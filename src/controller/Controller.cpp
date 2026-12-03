@@ -348,7 +348,9 @@ bool Controller::start(Transport chosen) {
     NimBLEDevice::setSecurityAuth(true, false, false);
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
     running.store(true);
-    if (xTaskCreatePinnedToCore(worker, "gb_pad", 8192, nullptr, 2, nullptr, 0) != pdPASS) {
+    // Peak use measured at 2.1 KB (connect, play, reconnect); every byte here is internal RAM
+    // that the BLE controller and game audio also need.
+    if (xTaskCreatePinnedToCore(worker, "gb_pad", 4096, nullptr, 2, nullptr, 0) != pdPASS) {
         running.store(false);
         NimBLEDevice::deinit(true);
         return false;

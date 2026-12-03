@@ -81,6 +81,11 @@ inline unsigned ulTaskNotifyTake(int, uint32_t ms) {
 }
 inline void vTaskDelay(uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 inline void vTaskDelete(void*) {}
+inline int xTaskCreatePinnedToCoreWithCaps(void (*fn)(void*), const char* name, unsigned stack, void* arg,
+                                           unsigned priority, TaskHandle_t* handle, int core, unsigned) {
+  return xTaskCreatePinnedToCore(fn, name, stack, arg, priority, handle, core);
+}
+inline void vTaskDeleteWithCaps(void* task) { vTaskDelete(task); }
 ''')
     (fake / "esp_heap_caps.h").write_text(r'''
 #pragma once
