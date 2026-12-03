@@ -1,5 +1,6 @@
 #include "gameboy/Controller.h"
 #include "Report.h"
+#include "UsbParkPolicy.h"
 #include "UsbSerialHost.h"
 
 #include <Arduino.h>
@@ -34,6 +35,26 @@ std::atomic<Controller::Transport> selectedTransport{Controller::Transport::Blue
 std::atomic<int> usbStartup{0};
 portMUX_TYPE mappingMux = portMUX_INITIALIZER_UNLOCKED;
 uint8_t mapping[8] = {0x40, 0x20, 0x10, 0x80, 0x08, 0x02, 0x04, 0x01};
+
+const UsbPlugDetector *plugDetector = nullptr;
+bool startUsb();
+bool stopWorker(uint32_t timeoutMs);
+
+void plugIsr(void *) {
+    if (plugDetector && plugDetector->notifyFromIsr) plugDetector->notifyFromIsr();
+}
+
+struct UsbParkPort {
+    bool stopHost() { return stopWorker(500); }
+    bool startHost() { return startUsb(); }
+    bool detectBegin() { return plugDetector->begin(); }
+    void detectEnd() { plugDetector->end(); }
+    bool plugged() { return plugDetector->plugged(); }
+    void watch(bool on) { plugDetector->watch(on, plugIsr, nullptr); }
+    bool wakeup(bool on) { return plugDetector->wakeup(on); }
+};
+UsbParkPort parkPort;
+controller_detail::UsbParkPolicy<UsbParkPort> usbPark(parkPort);
 
 void releaseInput() {
     linkUp.store(false);
@@ -264,8 +285,49 @@ void worker(void *) {
 
 }
 
+namespace {
+
+bool stopWorker(uint32_t timeoutMs) {
+    if (!running.load()) return true;
+    stopRequested.store(true);
+    stoppingRequested.store(true);
+    releaseInput();
+    if (timeoutMs > 3000) timeoutMs = 3000;
+    const uint32_t started = millis();
+    while (running.load() && uint32_t(millis() - started) < timeoutMs) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return !running.load();
+}
+
+bool startUsb() {
+    stopRequested.store(false);
+    stoppingRequested.store(false);
+    selectedTransport.store(Controller::Transport::UsbSerial);
+    releaseInput();
+    usbStartup.store(0);
+    running.store(true);
+    if (xTaskCreatePinnedToCore(usbWorker, "gb_usb_pad", 8192, nullptr, 2,
+                                nullptr, 0) != pdPASS) {
+        running.store(false);
+        return false;
+    }
+    const uint32_t started = millis();
+    while (usbStartup.load() == 0 && uint32_t(millis() - started) < 1500)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    if (usbStartup.load() == 1) {
+        if (plugDetector) usbPark.hostStarted(millis());
+        return true;
+    }
+    stopWorker(3000);
+    return false;
+}
+
+}
+
 bool Controller::start(Transport chosen) {
     if (!supportsTransport(chosen)) return false;
+    if (usbPark.parked()) return chosen == Transport::UsbSerial;
     if (running.load()) return selectedTransport.load() == chosen &&
                                !stoppingRequested.load();
     if (!loadMapping()) return false;
@@ -276,21 +338,7 @@ bool Controller::start(Transport chosen) {
     stopRequested.store(false);
     stoppingRequested.store(false);
     selectedTransport.store(chosen);
-    if (chosen == Transport::UsbSerial) {
-        usbStartup.store(0);
-        running.store(true);
-        if (xTaskCreatePinnedToCore(usbWorker, "gb_usb_pad", 8192, nullptr, 2,
-                                    nullptr, 0) != pdPASS) {
-            running.store(false);
-            return false;
-        }
-        const uint32_t started = millis();
-        while (usbStartup.load() == 0 && uint32_t(millis() - started) < 1500)
-            vTaskDelay(pdMS_TO_TICKS(10));
-        if (usbStartup.load() == 1) return true;
-        stop();
-        return false;
-    }
+    if (chosen == Transport::UsbSerial) return startUsb();
     if (NimBLEDevice::isInitialized()) return false; // setup service still owns radio
     if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) return false;
     if (!NimBLEDevice::init("Game Boy")) {
@@ -309,19 +357,25 @@ bool Controller::start(Transport chosen) {
 }
 
 bool Controller::stop(uint32_t timeoutMs) {
-    if (!running.load()) return true;
-    stopRequested.store(true);
-    stoppingRequested.store(true);
-    releaseInput();
-    if (timeoutMs > 3000) timeoutMs = 3000;
-    const uint32_t started = millis();
-    while (running.load() && uint32_t(millis() - started) < timeoutMs) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    return !running.load();
+    const bool stopped = stopWorker(timeoutMs);
+    if (stopped) usbPark.release();
+    return stopped;
 }
 
-bool Controller::active() { return running.load(); }
+void Controller::setUsbPlugDetector(const UsbPlugDetector *detector) { plugDetector = detector; }
+void Controller::service(bool menu) {
+    if (!plugDetector || selectedTransport.load() != Transport::UsbSerial) return;
+    using Change = decltype(usbPark)::Change;
+    const Change change = usbPark.service(millis(), connected(), menu);
+    if (change != Change::None)
+        Serial.printf("GB_PAD usb_host %s\n", change == Change::Parked ? "parked" : "resumed");
+}
+bool Controller::parked() { return usbPark.parked(); }
+bool Controller::plugPending() { return usbPark.plugPending(); }
+uint32_t Controller::nextServiceMs() { return usbPark.nextServiceMs(); }
+bool Controller::armPlugWake(bool on) { return usbPark.armWake(on); }
+
+bool Controller::active() { return running.load() || usbPark.parked(); }
 Controller::Transport Controller::transport() { return selectedTransport.load(); }
 bool Controller::supportsTransport(Transport value) {
 #if defined(CONFIG_IDF_TARGET_ESP32S3) && ARDUINO_USB_MODE

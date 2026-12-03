@@ -7,8 +7,12 @@ done
 gameboy_test_dir=$(mktemp -d "${TMPDIR:-/tmp}/gameboy-report.XXXXXX")
 trap 'rm -rf "$gameboy_test_dir"' EXIT HUP INT TERM
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror tests/controller_report.cpp -o "$gameboy_test_dir/controller"
+${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -Iinclude tests/render_policy.cpp -o "$gameboy_test_dir/render_policy"
+"$gameboy_test_dir/render_policy"
 "$gameboy_test_dir/controller"
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -Iinclude tests/controller_usb.cpp -o "$gameboy_test_dir/controller_usb"
 "$gameboy_test_dir/controller_usb"
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -pthread tests/controller_usb_lifecycle.cpp -o "$gameboy_test_dir/controller_usb_lifecycle"
 "$gameboy_test_dir/controller_usb_lifecycle"
+${CXX:-c++} -std=c++17 -Wall -Wextra -Werror tests/controller_usb_park.cpp -o "$gameboy_test_dir/controller_usb_park"
+"$gameboy_test_dir/controller_usb_park"
