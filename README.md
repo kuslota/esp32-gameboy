@@ -146,7 +146,9 @@ image are never touched.
 - `state_file.h`: `state_file_write/read` store a checkpoint with a checksum and
   the ROM identity. A read falls back to the `.bak` file unless the primary
   belongs to a different ROM or core layout. `state_file_crc32` computes the ROM
-  identity.
+  identity. `state_file_slot_write/read/exists` do the same for numbered saves
+  next to it: slot 0 is the checkpoint's own path and slots 1 to 3 append `.1`
+  to `.3`. A card can therefore move between hosts that use these functions.
 
 ### USB gamepad (`usb_gamepad.h`)
 
@@ -221,8 +223,16 @@ hardware and Bluetooth.
 6. `requestPause()`, `requestResume()`, `requestSave()`, `requestRetrySave()` and
    `requestStop()` set a flag and wake the emulator task, which sleeps on a task
    notification while paused or after a failed save. Pause, save and stop
-   write battery RAM and a full checkpoint.
-7. `join(timeoutMs)` waits for the task to finish. After a stop or an error,
+   write battery RAM and a full checkpoint. Until a game has run a frame or
+   loaded a slot they write nothing, so a start that is abandoned keeps the
+   previous checkpoint.
+7. `requestSaveSlot(slot)` and `requestLoadSlot(slot)` keep three saves of the
+   player's own beside the checkpoint. They are accepted only while `Paused`. The
+   phase is then `Saving` or `Loading` until the game is `Paused` again with
+   `Status::slotResult` set. A failure changes neither the game nor the save.
+   `startFromSlot(path, slot)` starts from one, and `hasSave(path, slot)` says
+   whether its file is there without validating it.
+8. `join(timeoutMs)` waits for the task to finish. After a stop or an error,
    call it before destroying or reusing the `Session`.
 
 Callbacks run on the emulator task and must copy data before returning:
@@ -280,8 +290,8 @@ The Bluetooth and USB details are in
 
 `./check-host.sh` compiles the real C sources and the `Session` against host
 shims and runs the whole suite: emulation and audio, state and battery file
-recovery, catalog path rules, pause boundaries, asynchronous saves, save-failure
-retries, and the USB frame, descriptor and console lifecycle logic. It needs
+recovery, catalog path rules, pause boundaries, asynchronous saves, save slots,
+save-failure retries, and the USB frame, descriptor and console lifecycle logic. It needs
 `python3`, a C compiler (`cc`) and a C++17 compiler. Board builds and hardware validation belong to
 your own firmware.
 

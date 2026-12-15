@@ -38,6 +38,12 @@ enum class Phase : uint8_t {
   Idle, Loading, Paused, Playing, Saving, SaveFailed, Error, Stopping
 };
 
+// A game has one automatic save, its checkpoint, and these numbered slots the player fills.
+constexpr unsigned kSaveSlots = 3;
+
+// The outcome of the last requestSaveSlot or requestLoadSlot.
+enum class SlotResult : uint8_t { None, Saved, Loaded, SaveFailed, LoadFailed };
+
 struct Status {
   Phase phase = Phase::Idle;
   int error = 0;
@@ -48,6 +54,7 @@ struct Status {
   uint64_t busyUs = 0;             // time spent emulating and handing frames over
   bool saveDirty = false;
   bool stateAvailable = false;
+  SlotResult slotResult = SlotResult::None;
 };
 
 // One Session owns the single core. Mount /sdcard before list/start.
@@ -63,17 +70,33 @@ class Session {
   // Validates ROM identity and checkpoint CRC before offering Continue.
   // Call on the UI task before start, not concurrently with a running game.
   bool hasCheckpoint(const char* romPath);
+  // Whether a file is there: slot 0 is the checkpoint, 1 to kSaveSlots the player's. Cheap, because
+  // only loading checks the contents.
+  static bool hasSave(const char* romPath, unsigned slot);
   // Returns once the task is launched; the load result arrives through status().
   bool start(const char* romPath, bool resumeState = false);
+  // Starts from slot 1 to kSaveSlots instead.
+  bool startFromSlot(const char* romPath, unsigned slot);
   void requestPause();
   void requestResume();
   void requestSave();
   void requestRetrySave();
   void requestStop();
+  // Only while Paused; false otherwise. The phase is Saving or Loading until the game is Paused
+  // again with slotResult set. A failure leaves the game and the other saves as they were.
+  bool requestSaveSlot(unsigned slot);
+  bool requestLoadSlot(unsigned slot);
   Status status() const;
   bool join(uint32_t timeoutMs);
 
  private:
+  static constexpr unsigned kNoSlot = ~0u;
+
+  bool launch(const char* romPath, unsigned slot);
+  bool requestSlot(unsigned slot, bool load);
+  bool saveSlot(unsigned slot);
+  bool loadSlot(unsigned slot);
+  void finishSlot(SlotResult result);
   static void taskEntry(void* context);
   static void saveEntry(void* context);
   void run();
@@ -106,10 +129,12 @@ class Session {
   std::atomic<bool> save_{false};
   std::atomic<bool> retry_{false};
   std::atomic<bool> stop_{false};
+  std::atomic<unsigned> saveSlot_{kNoSlot};
+  std::atomic<unsigned> loadSlot_{kNoSlot};
   char romPath_[288]{};
   char savePath_[288]{};
   char statePath_[300]{};
-  bool resumeState_ = false;
+  unsigned startSlot_ = kNoSlot;
   uint8_t* rom_ = nullptr;
   uint8_t* saveBuffer_ = nullptr;
   uint8_t* stateBuffer_ = nullptr;
@@ -119,6 +144,8 @@ class Session {
   uint32_t romCrc_ = 0;
   bool stateDirty_ = false;
   bool batteryLoaded_ = false;
+  bool batteryReplaced_ = false;  // By a loaded slot; a clock-only cartridge never marks itself dirty.
+  bool progressed_ = false;       // Until then nothing on the card may be replaced.
 };
 
 }
