@@ -25,6 +25,7 @@ constexpr char kRomDirectory[] = GAMEBOY_ROM_DIRECTORY;
 #ifndef GAMEBOY_AUTOSAVE_US
 #define GAMEBOY_AUTOSAVE_US 30000000u
 #endif
+static_assert(kSaveSlots == STATE_MANUAL_SLOT_COUNT, "the session offers every slot the files have");
 constexpr uint32_t kAutosaveUs = GAMEBOY_AUTOSAVE_US;
 // Stacks in PSRAM leave internal RAM to the gamepad's Bluetooth and game audio. Tasks with such a
 // stack must never write flash themselves; these only use the SD card.
@@ -134,13 +135,28 @@ bool Session::hasCheckpoint(const char* path) {
   return valid;
 }
 
-bool Session::start(const char* path, bool resumeState) {
+bool Session::hasSave(const char* path, unsigned slot) {
+  char rom[288], save[288], state[300], file[302], backup[306];
+  if (!pathFor(path, rom, save, state) || !state_file_slot_path(state, slot, file, sizeof(file))) return false;
+  snprintf(backup, sizeof(backup), "%s.bak", file);
+  size_t size = 0;
+  return regularFile(file, size) || regularFile(backup, size);
+}
+
+bool Session::start(const char* path, bool resumeState) { return launch(path, resumeState ? 0 : kNoSlot); }
+
+bool Session::startFromSlot(const char* path, unsigned slot) {
+  return slot >= 1 && slot <= kSaveSlots && launch(path, slot);
+}
+
+bool Session::launch(const char* path, unsigned slot) {
   if (task_ && !join(0)) return false;
   if (!callbacks_.buttons || !callbacks_.frame || !callbacks_.audio ||
       !pathFor(path, romPath_, savePath_, statePath_)) return false;
-  resumeState_ = resumeState;
+  startSlot_ = slot;
   pause_.store(false); resume_.store(false); save_.store(false);
   retry_.store(false); stop_.store(false);
+  saveSlot_.store(kNoSlot); loadSlot_.store(kNoSlot);
   portENTER_CRITICAL(&statusMux_);
   status_ = {};
   status_.phase = Phase::Loading;
@@ -168,6 +184,22 @@ void Session::requestResume() { resume_ = true; wake(); }
 void Session::requestSave() { save_ = true; wake(); }
 void Session::requestRetrySave() { retry_ = true; wake(); }
 void Session::requestStop() { stop_ = true; retry_ = true; wake(); }
+
+bool Session::requestSlot(unsigned slot, bool load) {
+  if (slot < 1 || slot > kSaveSlots) return false;
+  portENTER_CRITICAL(&statusMux_);
+  const bool paused = status_.phase == Phase::Paused;
+  if (paused) {
+    status_.phase = load ? Phase::Loading : Phase::Saving;
+    status_.slotResult = SlotResult::None;
+    (load ? loadSlot_ : saveSlot_).store(slot);
+  }
+  portEXIT_CRITICAL(&statusMux_);
+  if (paused) wake();
+  return paused;
+}
+bool Session::requestSaveSlot(unsigned slot) { return requestSlot(slot, false); }
+bool Session::requestLoadSlot(unsigned slot) { return requestSlot(slot, true); }
 
 Status Session::status() const {
   portENTER_CRITICAL(&statusMux_);
@@ -239,10 +271,11 @@ bool Session::submitBatteryBuffer() {
 
 bool Session::queueBatterySnapshot() {
   if (!saveSize_ || !saveBuffer_ || saveWorkerBusy_.load() || saveWorkerPending_.load() ||
-      !gb_emulator_save_dirty()) return false;
+      !(gb_emulator_save_dirty() || batteryReplaced_)) return false;
   if (!gb_emulator_save_copy(saveBuffer_, saveSize_)) return false;
   // Later cartridge writes mark SRAM dirty again while the worker owns this copy.
   gb_emulator_save_clean();
+  batteryReplaced_ = false;
   saveWorkerPending_.store(true);
   return submitBatteryBuffer();
 }
@@ -252,6 +285,7 @@ void Session::waitBatteryWrite() {
 }
 
 bool Session::persist(bool checkpoint) {
+  if (!progressed_) return true;
   update(Phase::Saving);
   if (saveSize_) {
     waitBatteryWrite();
@@ -266,7 +300,7 @@ bool Session::persist(bool checkpoint) {
         update(Phase::SaveFailed, -5, "Could not write battery save to SD card"); return false;
       }
     }
-    if (gb_emulator_save_dirty()) {
+    if (gb_emulator_save_dirty() || batteryReplaced_) {
       if (!queueBatterySnapshot()) {
         update(Phase::SaveFailed, -4, "Could not copy game progress"); return false;
       }
@@ -291,6 +325,28 @@ bool Session::persist(bool checkpoint) {
   return true;
 }
 
+bool Session::saveSlot(unsigned slot) {
+  return gb_emulator_state_copy(stateBuffer_, stateSize_) &&
+      state_file_slot_write(statePath_, slot, romCrc_, static_cast<uint32_t>(romSize_),
+                            stateBuffer_, stateSize_) == STATE_FILE_OK;
+}
+
+bool Session::loadSlot(unsigned slot) {
+  if (state_file_slot_read(statePath_, slot, romCrc_, static_cast<uint32_t>(romSize_),
+                           stateBuffer_, stateSize_) != STATE_FILE_OK ||
+      !gb_emulator_state_load(stateBuffer_, stateSize_)) return false;
+  stateDirty_ = true;
+  batteryReplaced_ = saveSize_ != 0;
+  return true;
+}
+
+void Session::finishSlot(SlotResult result) {
+  portENTER_CRITICAL(&statusMux_);
+  status_.slotResult = result;
+  portEXIT_CRITICAL(&statusMux_);
+  update(Phase::Paused);
+}
+
 void Session::cleanup() {
   if (saveTask_) {
     saveWorkerStop_.store(true);
@@ -308,6 +364,7 @@ void Session::cleanup() {
   heap_caps_free(saveBuffer_); saveBuffer_ = nullptr; saveSize_ = 0;
   heap_caps_free(stateBuffer_); stateBuffer_ = nullptr; stateSize_ = 0;
   romCrc_ = 0; stateDirty_ = false; batteryLoaded_ = false;
+  batteryReplaced_ = progressed_ = false;
 }
 
 void Session::taskEntry(void* context) {
@@ -372,16 +429,16 @@ void Session::run() {
     portENTER_CRITICAL(&statusMux_);
     status_.stateAvailable = state == STATE_FILE_OK;
     portEXIT_CRITICAL(&statusMux_);
-    if (resumeState_) {
-      if (state != STATE_FILE_OK || !gb_emulator_state_load(stateBuffer_, stateSize_)) {
-        update(Phase::Error, -18, "Checkpoint unavailable or incompatible"); goto finished;
-      }
+    if (startSlot_ == 0 && (state != STATE_FILE_OK || !gb_emulator_state_load(stateBuffer_, stateSize_))) {
+      update(Phase::Error, -18, "Checkpoint unavailable or incompatible"); goto finished;
+    }
+    if (startSlot_ != 0 && startSlot_ != kNoSlot && !loadSlot(startSlot_)) {
+      update(Phase::Error, -18, "Saved state unavailable or incompatible"); goto finished;
     }
   }
   if (!startSaveWorker()) {
     update(Phase::Error, -19, "Could not start battery save worker"); goto finished;
   }
-  // A pause before the first emulated frame still needs a resumable checkpoint.
   stateDirty_ = true;
   update(Phase::Playing);
   {
@@ -403,6 +460,13 @@ void Session::run() {
         // The stop path owns the next transition. Do not publish Paused while
         // the host is preparing to release display and audio resources.
         if (!stop_.load()) update(Phase::Paused);
+      }
+      if (const unsigned slot = saveSlot_.exchange(kNoSlot); slot != kNoSlot)
+        finishSlot(saveSlot(slot) ? SlotResult::Saved : SlotResult::SaveFailed);
+      if (const unsigned slot = loadSlot_.exchange(kNoSlot); slot != kNoSlot) {
+        const bool loaded = loadSlot(slot);
+        progressed_ |= loaded;
+        finishSlot(loaded ? SlotResult::Loaded : SlotResult::LoadFailed);
       }
       if (stop_.load()) {
         if (!persist(true)) continue;
@@ -452,7 +516,7 @@ void Session::run() {
       status_.busyUs += static_cast<uint64_t>(frameEnd - frameStart);
       portEXIT_CRITICAL(&statusMux_);
       skippedLast = !render;
-      stateDirty_ = true;
+      stateDirty_ = progressed_ = true;
       setDirty(true);
       uint64_t now = static_cast<uint64_t>(esp_timer_get_time());
       if (saveSize_ && gb_emulator_save_dirty() && !saveWorkerBusy_.load() &&

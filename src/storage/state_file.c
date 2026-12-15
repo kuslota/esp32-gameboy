@@ -172,3 +172,51 @@ state_file_status_t state_file_read(const char *path, uint32_t rom_crc32,
     if (backup_status == STATE_FILE_WRONG_ROM || backup_status == STATE_FILE_WRONG_SIZE) return backup_status;
     return STATE_FILE_INVALID;
 }
+
+bool state_file_slot_path(const char *auto_path, unsigned slot, char *out, size_t capacity)
+{
+    if (!auto_path || !*auto_path || !out || slot > STATE_MANUAL_SLOT_COUNT) return false;
+    size_t length = strlen(auto_path);
+    size_t suffix = slot ? 2u : 0u;
+    if (length >= capacity || capacity - length <= suffix) return false;
+    memmove(out, auto_path, length);
+    if (slot) {
+        out[length++] = '.';
+        out[length++] = (char)('0' + slot);
+    }
+    out[length] = '\0';
+    return true;
+}
+
+state_file_status_t state_file_slot_write(const char *auto_path, unsigned slot,
+    uint32_t rom_crc32, uint32_t rom_size, const uint8_t *payload, size_t payload_size)
+{
+    char path[512];
+    if (!state_file_slot_path(auto_path, slot, path, sizeof(path))) return STATE_FILE_INVALID;
+    return state_file_write(path, rom_crc32, rom_size, payload, payload_size);
+}
+
+state_file_status_t state_file_slot_read(const char *auto_path, unsigned slot,
+    uint32_t rom_crc32, uint32_t rom_size, uint8_t *payload, size_t exact_payload_size)
+{
+    char path[512];
+    if (!state_file_slot_path(auto_path, slot, path, sizeof(path))) return STATE_FILE_INVALID;
+    return state_file_read(path, rom_crc32, rom_size, payload, exact_payload_size);
+}
+
+state_file_status_t state_file_slot_exists(const char *auto_path, unsigned slot,
+    uint32_t rom_crc32, uint32_t rom_size, size_t exact_payload_size, bool *exists)
+{
+    char path[512];
+    if (!exists) return STATE_FILE_INVALID;
+    *exists = false;
+    if (!state_file_slot_path(auto_path, slot, path, sizeof(path)) || !rom_size ||
+        !exact_payload_size || exact_payload_size > STATE_FILE_MAX_PAYLOAD) return STATE_FILE_INVALID;
+    uint8_t *payload = state_alloc(exact_payload_size);
+    if (!payload) return STATE_FILE_IO_ERROR;
+    state_file_status_t status = state_file_read(path, rom_crc32, rom_size, payload, exact_payload_size);
+    free(payload);
+    if (status == STATE_FILE_MISSING) return STATE_FILE_OK;
+    if (status == STATE_FILE_OK) *exists = true;
+    return status;
+}

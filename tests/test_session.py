@@ -114,6 +114,9 @@ inline int64_t esp_timer_get_time() {
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <thread>
 #include <vector>
 using namespace std::chrono_literals;
@@ -139,6 +142,13 @@ void frame(void* context, const uint8_t*, size_t size) {
 void audio(void* context, const int16_t*, size_t count) {
   if (count != 523 && count != 524) std::abort();
   static_cast<Signals*>(context)->audio++;
+}
+std::string contents(const std::string& path) {
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file), {}};
+}
+void writeAll(const std::string& path, const std::string& bytes) {
+  std::ofstream(path, std::ios::binary) << bytes;
 }
 template <typename F> void until(F predicate) {
   for (int i = 0; i < 500; ++i) {
@@ -233,6 +243,87 @@ int main(int argc, char** argv) {
   session.requestStop();
   until([&] { return session.status().phase == Phase::Idle; });
   if (!session.join(1000)) return 20;
+  // Slots: each is its own save, and only a successful load changes the running game.
+  const std::string rom = argv[2], checkpoint = rom + ".state";
+  auto paused = [&] { return session.status().phase == Phase::Paused; };
+  auto finish = [&] {
+    session.requestStop();
+    until([&] { return session.status().phase == Phase::Idle; });
+    if (!session.join(1000)) std::exit(60);
+  };
+  auto playThenPause = [&] {
+    const auto from = session.status().frames;
+    until([&] { return session.status().frames >= from + 12; });
+    session.requestPause();
+    until(paused);
+  };
+  for (unsigned slot = 1; slot <= gameboy::kSaveSlots; ++slot) if (session.hasSave(rom.c_str(), slot)) return 41;
+  if (!session.hasSave(rom.c_str(), 0) || session.hasSave(rom.c_str(), 4) || session.hasSave("/elsewhere.gb", 1)) return 42;
+  if (session.requestSaveSlot(1) || session.startFromSlot(argv[2], 0) || session.startFromSlot(argv[2], 4)) return 43;
+  if (!session.start(argv[2])) return 44;
+  until([&] { return session.status().phase == Phase::Playing; });
+  if (session.requestSaveSlot(1) || session.requestLoadSlot(1)) return 45;
+  playThenPause();
+  if (session.requestSaveSlot(0) || session.requestSaveSlot(4)) return 46;
+  if (!session.requestSaveSlot(1) || session.requestSaveSlot(2)) return 47;
+  until(paused);
+  if (session.status().slotResult != gameboy::SlotResult::Saved || !session.hasSave(rom.c_str(), 1)) return 48;
+  const auto first = contents(rom + ".state.1");
+  if (first != contents(checkpoint)) return 49;
+  session.requestResume();
+  playThenPause();
+  if (contents(checkpoint) == first || contents(rom + ".state.1") != first) return 50;
+  // An empty slot cannot be loaded, and a failed write keeps the slot's old save.
+  const auto later = contents(checkpoint);
+  if (!session.requestLoadSlot(2)) return 51;
+  until(paused);
+  if (session.status().slotResult != gameboy::SlotResult::LoadFailed) return 52;
+  std::filesystem::create_directory(rom + ".state.1.tmp");
+  if (!session.requestSaveSlot(1)) return 53;
+  until(paused);
+  std::filesystem::remove(rom + ".state.1.tmp");
+  if (session.status().slotResult != gameboy::SlotResult::SaveFailed || contents(rom + ".state.1") != first) return 54;
+  if (!session.requestSaveSlot(3)) return 55;
+  until(paused);
+  if (contents(rom + ".state.3") != later) return 56;
+  // A loaded slot becomes the game's progress: both its checkpoint and its battery save.
+  writeAll(save, std::string(contents(save).size(), '\x11'));
+  if (!session.requestLoadSlot(1)) return 57;
+  until(paused);
+  if (session.status().slotResult != gameboy::SlotResult::Loaded || contents(checkpoint) != later) return 58;
+  finish();
+  if (contents(checkpoint) != first || contents(save)[0] != 0x5b) return 59;
+  // A start that is stopped before its first frame replaces nothing on the card.
+  static std::atomic<bool> hold{false};
+  gameboy::Session held;
+  activeSession = &held;
+  if (!held.begin({&signals, buttons, frame, audio, nullptr, 33334, [](void*) {
+        while (hold) std::this_thread::sleep_for(1ms);
+      }})) return 61;
+  const std::string marker(contents(save).size(), '\x22');
+  for (const unsigned slot : {0u, 3u}) {
+    writeAll(save, marker);
+    hold = true;
+    if (!(slot ? held.startFromSlot(argv[2], slot) : held.start(argv[2]))) return 62;
+    until([&] { return held.status().phase == Phase::Playing; });
+    held.requestStop();
+    hold = false;
+    until([&] { return held.status().phase == Phase::Idle; });
+    if (!held.join(1000)) return 63;
+    if (contents(checkpoint) != first || contents(save) != marker) return 64;
+  }
+  // Starting from a slot plays on from it. A damaged one is refused and changes nothing.
+  activeSession = &session;
+  if (!session.startFromSlot(argv[2], 3)) return 65;
+  until([&] { return session.status().phase == Phase::Playing; });
+  playThenPause();
+  finish();
+  if (contents(checkpoint) == first || contents(checkpoint) == later || contents(save)[0] != 0x5b) return 66;
+  const auto kept = contents(checkpoint);
+  writeAll(rom + ".state.2", "damaged");
+  if (!session.hasSave(rom.c_str(), 2) || !session.startFromSlot(argv[2], 2)) return 67;
+  until([&] { return session.status().phase == Phase::Error; });
+  if (!session.join(1000) || session.status().error != -18 || contents(checkpoint) != kept) return 68;
   // Without a sample-time hook every emulated frame is drawn.
   const int priorFrames = signals.frames.load();
   if (!session.start(argv[1])) return 30;
@@ -291,7 +382,7 @@ int main(int argc, char** argv) {
   // Loading, Playing, 22 pause/resume pairs, Saving and Stopping each announce themselves,
   // plus the notice after the task has finished.
   if (skipping.phaseChanges < 40) return 40;
-  std::puts("PASS: autostart, pause boundary, async battery autosave, drain, failure retention, retry, stop");
+  std::puts("PASS: autostart, pause boundary, async battery autosave, drain, failure retention, retry, stop, save slots");
 }
 ''')
     objects = []
